@@ -143,13 +143,13 @@ impl Session {
         if mine.applied_revision >= rules.revision && mine.applied_at > 0 {
             return Ok(Auto::Nothing);
         }
-        if mine.held.as_ref().is_some_and(|h| h.revision == rules.revision) {
+        if mine.held.as_ref().is_some_and(|h| h.revision == rules.revision && h.version == env!("CARGO_PKG_VERSION")) {
             return Ok(Auto::Nothing);
         }
         let plan = apply::plan(&self.ctx, &rules, &self.client)?;
         let hold = |reasons: Vec<String>| -> Result<Auto, Error> {
             let revision = rules.revision;
-            self.update_me(Some(&rules), |d| d.held = Some(Held { revision, reasons: reasons.clone() }))?;
+            self.update_me(Some(&rules), |d| d.held = Some(Held { revision, reasons: reasons.clone(), version: env!("CARGO_PKG_VERSION").into() }))?;
             Ok(Auto::Held { revision, reasons })
         };
         if !plan.problems.is_empty() {

@@ -69,6 +69,10 @@ pub struct DeviceState {
 pub struct Held {
     pub revision: u64,
     pub reasons: Vec<String>,
+    /// The Setu version that held it. A newer Setu checks the revision again, since it may now
+    /// apply what the older one could not. Missing in holds written before this field.
+    #[serde(default)]
+    pub version: String,
 }
 
 /// Who is signed in, without secrets.
