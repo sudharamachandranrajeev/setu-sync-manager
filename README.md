@@ -206,12 +206,35 @@ Your rules, settings, this computer's sync identity and your files are kept. Set
 downloads signed with its release key. If the signature does not match, it installs nothing
 and tells you.
 
-On Linux, running the install command again also updates Setu, and keeps your start-at-login
-choice:
+### Update by hand (always works)
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/sudharamachandranrajeev/setu-sync-manager/main/install-linux.sh | bash
-```
+Use this when **Update now** does not appear, for example when a new version is out but not yet
+signed. Your rules, settings and files are kept.
+
+**Linux (Arch, Omarchy, Ubuntu, Debian, Fedora):**
+
+1. Open a terminal (on Omarchy: `Super + Enter`).
+2. Paste this line and press Enter. It always installs the newest version and keeps your
+   start-at-login choice:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/sudharamachandranrajeev/setu-sync-manager/main/install-linux.sh | bash
+   ```
+
+3. Type your password if it asks.
+4. Setu opens again. Check the version next to the name at the top of the window, for example
+   **v0.1.0-alpha.10**.
+
+**Windows:**
+
+1. Open the [Releases page](https://github.com/sudharamachandranrajeev/setu-sync-manager/releases)
+   and download the newest `Setu-…-windows-x64-setup.exe`.
+2. Double-click it. If **Windows protected your PC** appears, click **More info**, then
+   **Run anyway**.
+3. Click **Install**. Setu closes for a moment and opens again with the new version.
+
+**After updating, if you moved folders on another computer:** Setu renames the same folders on
+this computer by itself within a minute or two. Nothing is copied again.
 
 ### From 0.1.0-alpha.4 or older: once
 
