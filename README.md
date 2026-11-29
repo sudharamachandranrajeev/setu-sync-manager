@@ -191,7 +191,7 @@ You need:
    check it there. The bottom bar shows the progress.
 
 Prefer the terminal? `setu sign-in <server> <email>`, `setu join`, `setu rule …` and
-`setu apply` do the same (`setu help` lists everything). They talk to the running Setu.
+`setu apply` do the same, and `setu moves accept` takes in folders you moved (`setu help` lists everything). They talk to the running Setu.
 
 ## ⬆️ Updating
 
