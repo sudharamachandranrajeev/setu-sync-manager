@@ -103,6 +103,22 @@ fn inside(child: &Path, parent: &Path, os: Os) -> bool {
     }
 }
 
+/// `inside`, with links followed: the nearest part of `path` that exists, resolved, must lie
+/// under the resolved root. A link inside the folder that leads elsewhere does not count.
+fn really_inside(path: &Path, root: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else { return false };
+    let mut probe = path;
+    loop {
+        if let Ok(real) = probe.canonicalize() {
+            return real.starts_with(&root);
+        }
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => return false,
+        }
+    }
+}
+
 fn label(rel: &str, root: &Path) -> String {
     let name = if rel.is_empty() {
         root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into())
@@ -363,6 +379,9 @@ pub fn execute(ctx: &Ctx, rs: &RuleSet, plan: &Plan, client: &Client) -> Result<
             }
             Action::Add { id, rel, path, folder_type, lines, .. } => {
                 let path = PathBuf::from(path);
+                if !rel.is_empty() && !really_inside(&path, &ctx.root) {
+                    return Err(Error::Rules(format!("{rel}: leads outside this computer's Setu folder (through a link); left alone")));
+                }
                 std::fs::create_dir_all(&path)?;
                 write_stignore(&path, id, lines)?;
                 if defaults.is_none() {
@@ -384,7 +403,7 @@ pub fn execute(ctx: &Ctx, rs: &RuleSet, plan: &Plan, client: &Client) -> Result<
             Action::Move { id, rel, from, path, rename, folder_type, lines } => {
                 let to = PathBuf::from(path);
                 // Checked when planning; checked again here because a plan is data too.
-                if !inside(&to, &ctx.root, ctx.os) || !inside(Path::new(from), &ctx.root, ctx.os) {
+                if !inside(&to, &ctx.root, ctx.os) || !inside(Path::new(from), &ctx.root, ctx.os) || !really_inside(&to, &ctx.root) || !really_inside(Path::new(from), &ctx.root) {
                     return Err(Error::Rules(format!("{rel}: a move outside this computer's Setu folder was refused")));
                 }
                 let patch = json!({ "label": label(rel, &ctx.root), "type": folder_type, "devices": devices });
@@ -411,4 +430,25 @@ fn write_stignore(dir: &Path, id: &str, lines: &[String]) -> Result<(), Error> {
     }
     std::fs::write(&p, lines.join("\n") + "\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::really_inside;
+
+    #[test]
+    fn paths_are_inside_only_when_their_real_place_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, away) = (tmp.path().join("root"), tmp.path().join("away"));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        assert!(really_inside(&root.join("a/new/deeper"), &root), "not made yet, under the root");
+        assert!(really_inside(&root.join("new"), &root));
+        assert!(!really_inside(&away.join("x"), &root));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&away, root.join("link")).unwrap();
+            assert!(!really_inside(&root.join("link/x"), &root), "a link that leads out does not count");
+        }
+    }
 }

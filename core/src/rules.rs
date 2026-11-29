@@ -244,6 +244,9 @@ impl RuleSet {
         if kept.len() != self.ids.len() {
             return bad("two moved folders keep the same folder ID".into());
         }
+        if kept.contains(&crate::compile::folder_id("")) {
+            return bad("a moved folder keeps the ID of the whole folder".into());
+        }
         if let Some(p) = self.rules.keys().find(|p| !self.ids.contains_key(*p) && kept.contains(&crate::compile::folder_id(p))) {
             return bad(format!("{p:?} has the folder ID a moved folder keeps"));
         }
@@ -545,6 +548,8 @@ mod tests {
         rs.set("other", Kind::Dir, Some(Mode::Both)).unwrap();
         rs.ids.insert("x".into(), crate::compile::folder_id("other"));
         assert!(rs.validate().is_err(), "a moved folder keeps another folder's ID");
+        rs.ids.insert("x".into(), crate::compile::folder_id(""));
+        assert!(rs.validate().is_err(), "a moved folder keeps the whole folder's ID");
     }
 
     #[test]
