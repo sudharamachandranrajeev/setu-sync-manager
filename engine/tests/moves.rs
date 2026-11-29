@@ -126,19 +126,28 @@ fn moved_folders_are_renamed_not_copied() {
     setu_core::moves::accept(&mut rs, &pairs).unwrap();
     rs.revision = 2;
 
+    // On B, bhandara-scan lost its marker (re-created by hand, say): B cannot prove that copy is
+    // the folder, so it must start afresh at the new place and leave the old files alone.
+    std::fs::remove_dir_all(rb.join("bhandara-scan/.stfolder")).unwrap();
+
     let before = received_from(&b.client, &a.id);
     let actions = apply_both(&rs, [(&ca, &a), (&cb, &b)]);
     set_paused(&a.client, false);
     let moves = |acts: &[Action]| acts.iter().filter_map(|x| if let Action::Move { rename, .. } = x { Some(*rename) } else { None }).collect::<Vec<_>>();
     assert_eq!(moves(&actions[0]), vec![false, false], "A already has them in place: {:?}", actions[0]);
-    assert_eq!(moves(&actions[1]), vec![true, true], "B renames its copies: {:?}", actions[1]);
+    assert_eq!(moves(&actions[1]), vec![true], "B renames the copy it can prove: {:?}", actions[1]);
+    let fresh = |acts: &[Action], k: &str| acts.iter().filter(|x| matches!((x, k), (Action::Remove { .. }, "remove") | (Action::Add { .. }, "add"))).count();
+    assert_eq!((fresh(&actions[1], "remove"), fresh(&actions[1], "add")), (1, 1), "B starts the unproved folder afresh: {:?}", actions[1]);
 
     // B now has the same layout, its files renamed in place.
     assert_eq!(read(&rb, "Chanda/Code/big.txt").map(|s| s.len()), Some(big.len()));
-    assert_eq!(read(&rb, "bhandara/Scans/bhandara-scan/scan.txt").as_deref(), Some("scan"));
+    assert!(wait_for(90, || read(&rb, "bhandara/Scans/bhandara-scan/scan.txt")).as_deref() == Some("scan"), "the fresh folder was never filled");
+    // The unproved old copy on B is left untouched, and nothing was deleted on A.
+    assert_eq!(read(&rb, "bhandara-scan/scan.txt").as_deref(), Some("scan"));
+    assert_eq!(read(&ra, "bhandara/Scans/bhandara-scan/scan.txt").as_deref(), Some("scan"));
     // Exact names: on Windows `chanda` would "exist" as `Chanda`.
     let top: Vec<String> = std::fs::read_dir(&rb).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    assert!(!top.iter().any(|n| n == "chanda" || n == "bhandara-scan" || n.ends_with(".setu-moving")), "{top:?}");
+    assert!(!top.iter().any(|n| n == "chanda" || n.ends_with(".setu-moving")), "{top:?}");
     assert!(wait_for(90, || (settled(&a.client) && settled(&b.client)).then_some(())).is_some(), "folders never settled after the move");
 
     // Nothing travelled again: far less than the 4 MB file (index updates only).
@@ -149,7 +158,9 @@ fn moved_folders_are_renamed_not_copied() {
         assert!(conflict_copies(root).is_empty(), "{:?}", conflict_copies(root));
         let files = walk(root);
         assert_eq!(files.iter().filter(|p| p.ends_with("/big.txt")).count(), 1, "{files:?}");
-        assert_eq!(files.iter().filter(|p| p.ends_with("/scan.txt")).count(), 1, "{files:?}");
+        // B also keeps its unproved old copy of scan.txt, for the person to check.
+        let scans = if *root == rb { 2 } else { 1 };
+        assert_eq!(files.iter().filter(|p| p.ends_with("scan.txt")).count(), scans, "{files:?}");
     }
 
     // Syncing goes on at the new places.

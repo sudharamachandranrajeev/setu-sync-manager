@@ -259,10 +259,21 @@ pub fn plan(ctx: &Ctx, rs: &RuleSet, client: &Client) -> Result<Plan, Error> {
                         message: format!("{shown} already has files, and the folder that moved there is still at {from_shown}. Setu never merges two folders: empty or rename {shown}, then review again."),
                     });
                     continue;
+                } else if !has_files(&path) {
+                    // Neither place has this folder's marker: what is at the old place (if
+                    // anything) cannot be proved to be this folder, and trusting it could send
+                    // "deleted" for every file it lacks. Start the folder afresh at the new
+                    // place, filled from the other computers; the old files stay untouched.
+                    removes.push(Action::Remove { id: spec.id.clone(), rel: spec.rel.clone(), path: from_shown.clone() });
+                    adds.push(Action::Add { id: spec.id.clone(), rel: spec.rel.clone(), path: shown.clone(), folder_type: ftype, files_only: spec.files_only, lines });
+                    if has_files(&from) {
+                        plan.warnings.push(format!("{from_shown} has no Syncthing marker, so Setu cannot be sure it is this folder. It is left as it is; {shown} is filled from the other computers. Delete {from_shown} once you have checked it."));
+                    }
+                    continue;
                 } else {
                     plan.problems.push(Problem {
                         path: spec.rel.clone(),
-                        message: format!("The folder that moved to {shown} is not at {from_shown} or at {shown} on this computer. Put it back in one of those places, then review again."),
+                        message: format!("The folder that moved to {shown} is not at {from_shown}, and {shown} has files without this folder's marker. Setu never merges two folders: empty or rename {shown}, then review again."),
                     });
                     continue;
                 };
