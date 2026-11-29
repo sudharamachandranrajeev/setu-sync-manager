@@ -156,6 +156,12 @@ pub fn plan(ctx: &Ctx, rs: &RuleSet, client: &Client) -> Result<Plan, Error> {
     let mut adds = Vec::new();
     for spec in &specs {
         let path = join_rel(&ctx.root, &spec.rel);
+        // A part such as `C:` makes Windows drop the root when joining. Rules come from other
+        // computers, so never act on a folder outside this computer's Setu folder.
+        if !spec.rel.is_empty() && !inside(&path, &ctx.root, ctx.os) {
+            plan.problems.push(Problem { path: spec.rel.clone(), message: "This path points outside this computer's Setu folder, so it is left alone.".into() });
+            continue;
+        }
         let ftype = folder_type(&spec.mode, &ctx.me, rs.receive_only(&ctx.me)).to_string();
         let lines = render(spec, &rs.always_ignore, ctx.os);
         let shown = path.to_string_lossy().into_owned();
@@ -377,6 +383,10 @@ pub fn execute(ctx: &Ctx, rs: &RuleSet, plan: &Plan, client: &Client) -> Result<
             }
             Action::Move { id, rel, from, path, rename, folder_type, lines } => {
                 let to = PathBuf::from(path);
+                // Checked when planning; checked again here because a plan is data too.
+                if !inside(&to, &ctx.root, ctx.os) || !inside(Path::new(from), &ctx.root, ctx.os) {
+                    return Err(Error::Rules(format!("{rel}: a move outside this computer's Setu folder was refused")));
+                }
                 let patch = json!({ "label": label(rel, &ctx.root), "type": folder_type, "devices": devices });
                 move_folder(client, id, Path::new(from), &to, *rename, patch)?;
                 client.set_ignores(id, lines)?;

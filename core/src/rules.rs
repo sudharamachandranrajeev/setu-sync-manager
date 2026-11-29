@@ -2,7 +2,7 @@
 //! overrides it. Both computers share the same rules file (in the `setu-control` folder), so it
 //! names devices by their Syncthing device ID and paths relative to each computer's root.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -238,6 +238,14 @@ impl RuleSet {
             if !id.starts_with(crate::compile::FOLDER_PREFIX) {
                 return bad(format!("{id:?} is not a Setu folder ID"));
             }
+        }
+        // One ID, one folder: two folders sharing an ID would take turns moving each other.
+        let kept: BTreeSet<&String> = self.ids.values().collect();
+        if kept.len() != self.ids.len() {
+            return bad("two moved folders keep the same folder ID".into());
+        }
+        if let Some(p) = self.rules.keys().find(|p| !self.ids.contains_key(*p) && kept.contains(&crate::compile::folder_id(p))) {
+            return bad(format!("{p:?} has the folder ID a moved folder keeps"));
         }
         if self.devices.is_empty() || self.devices.len() > MAX_DEVICES {
             return bad(format!("rules must name 1 to {MAX_DEVICES} computers, found {}", self.devices.len()));
@@ -524,6 +532,19 @@ mod tests {
         assert!(rs.validate().is_err());
         rs.version = VERSION_MOVES;
         rs.validate().unwrap();
+    }
+
+    #[test]
+    fn a_folder_id_is_kept_by_one_folder_only() {
+        let mut rs = two();
+        rs.version = VERSION_MOVES;
+        rs.ids.insert("x".into(), "setu-f-000000000000".into());
+        rs.ids.insert("y".into(), "setu-f-000000000000".into());
+        assert!(rs.validate().is_err(), "two moved folders, one ID");
+        rs.ids.remove("y");
+        rs.set("other", Kind::Dir, Some(Mode::Both)).unwrap();
+        rs.ids.insert("x".into(), crate::compile::folder_id("other"));
+        assert!(rs.validate().is_err(), "a moved folder keeps another folder's ID");
     }
 
     #[test]
