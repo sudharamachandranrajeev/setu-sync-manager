@@ -62,7 +62,15 @@ pub struct FolderProgress {
     pub other_completion: Option<f64>,
     /// Files being copied to this computer right now (the first few).
     pub copying: Vec<String>,
+    /// Why the folder is stuck, or how many files could not be copied, if anything is wrong.
+    pub error: Option<String>,
 }
+
+/// The other computers' completion per folder from earlier readings. Asking the engine for
+/// completion is its costliest question, so while a folder is idle the last answer is reused
+/// and only refreshed now and then (`read_with`, `fresh`).
+#[derive(Default)]
+pub struct Completions(std::collections::HashMap<(String, String), Value>);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,6 +138,12 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
 
 /// Read what is left to copy, both ways, in every Setu folder, and the connection counters.
 pub fn read(client: &Client, me: &str, at_ms: u64) -> Result<Reading, Error> {
+    read_with(client, me, at_ms, &mut Completions::default(), true)
+}
+
+/// `read`, reusing the other computers' completion from `cache` for folders that are idle
+/// here, unless `fresh`.
+pub fn read_with(client: &Client, me: &str, at_ms: u64, cache: &mut Completions, fresh: bool) -> Result<Reading, Error> {
     let folders: Vec<Value> = client.folders()?.into_iter().filter(|f| f["id"].as_str().is_some_and(|i| i.starts_with(FOLDER_PREFIX))).collect();
     let mut sharing: BTreeSet<String> = BTreeSet::new();
     for f in &folders {
@@ -183,6 +197,10 @@ pub fn read(client: &Client, me: &str, at_ms: u64) -> Result<Reading, Error> {
                     p.global_files = st["globalFiles"].as_u64().unwrap_or(0);
                     p.need_bytes = st["needBytes"].as_u64().unwrap_or(0);
                     p.need_files = st["needFiles"].as_u64().unwrap_or(0) + st["needDeletes"].as_u64().unwrap_or(0);
+                    let pull_errors = st["pullErrors"].as_u64().unwrap_or(0);
+                    p.error = st["error"].as_str().filter(|e| !e.is_empty()).map(String::from).or_else(|| {
+                        (pull_errors > 0).then(|| format!("{pull_errors} file{} could not be copied", if pull_errors == 1 { "" } else { "s" }))
+                    });
                 }
                 Err(_) => p.state = "unknown".into(),
             }
@@ -191,7 +209,15 @@ pub fn read(client: &Client, me: &str, at_ms: u64) -> Result<Reading, Error> {
             if !online.contains(d) {
                 continue;
             }
-            if let Ok(c) = client.completion(&id, d) {
+            let key = (id.clone(), d.to_string());
+            let reuse = !fresh && p.state == "idle" && p.need_files == 0;
+            let c = match cache.0.get(&key) {
+                Some(c) if reuse => Some(c.clone()),
+                _ => client.completion(&id, d).ok().inspect(|c| {
+                    cache.0.insert(key, c.clone());
+                }),
+            };
+            if let Some(c) = c {
                 p.other_need_bytes += c["needBytes"].as_u64().unwrap_or(0);
                 p.other_need_files += c["needItems"].as_u64().unwrap_or(0) + c["needDeletes"].as_u64().unwrap_or(0);
                 if let Some(pc) = c["completion"].as_f64() {

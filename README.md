@@ -100,36 +100,76 @@ You need:
 - [Tailscale](https://tailscale.com/download) on every computer, signed in to the same account.
   On Linux the install command below sets it up for you.
 
-1. **Install Setu on each computer.**
+1. **Install Setu on each computer.** Pick your system below.
 
-   **Windows:** download `Setu-…-windows-x64-setup.exe` from the
-   [Releases page](https://github.com/sudharamachandranrajeev/setu-sync-manager/releases) and
-   run it. It is not code-signed yet, so Windows SmartScreen may warn: choose **More info**, then
-   **Run anyway**.
+   <details open>
+   <summary><b>🪟 Windows 10 or 11</b></summary>
 
-   **Linux (Arch, Omarchy, Ubuntu, Debian, Fedora):** open a terminal (on Omarchy:
-   `Super + Enter`), paste this line and press Enter:
+   1. Open the [Releases page](https://github.com/sudharamachandranrajeev/setu-sync-manager/releases)
+      and, under the newest version, click `Setu-…-windows-x64-setup.exe` to download it.
+   2. Double-click the downloaded file.
+   3. If a blue **Windows protected your PC** box appears (Setu is not code-signed yet), click
+      **More info**, then **Run anyway**.
+   4. Click **Install**. Setu opens by itself when it is done.
+   5. Install [Tailscale for Windows](https://tailscale.com/download/windows) too, if you have not,
+      and sign in with the same account as your other computers.
+
+   </details>
+
+   <details open>
+   <summary><b>🐧 Arch Linux and Omarchy</b></summary>
+
+   1. Open a terminal (on Omarchy: `Super + Enter`).
+   2. Paste this line and press Enter:
+
+      ```sh
+      curl -fsSL https://raw.githubusercontent.com/sudharamachandranrajeev/setu-sync-manager/main/install-linux.sh | bash
+      ```
+
+   3. Type your password when it asks. It installs what Setu needs with pacman
+      (`webkit2gtk-4.1 gtk3 libayatana-appindicator`, and `tailscale` if missing).
+   4. If it shows a Tailscale link, open it and sign in with the same account as your other
+      computers.
+   5. Setu opens by itself. Later, find it in the app menu (on Omarchy: `Super + Space`, type
+      *Setu*).
+
+   </details>
+
+   <details>
+   <summary><b>🐧 Ubuntu, Debian, Linux Mint and Fedora</b></summary>
+
+   Same line as for Arch. It uses `apt` or `dnf` instead of pacman by itself:
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/sudharamachandranrajeev/setu-sync-manager/main/install-linux.sh | bash
    ```
 
-   That is all. Type your password when it asks. The command:
+   Type your password when it asks, sign in to Tailscale if it shows a link, and Setu opens.
 
-   1. installs the few libraries Setu's window needs (on Arch and Omarchy:
-      `sudo pacman -S --needed webkit2gtk-4.1 gtk3 libayatana-appindicator`);
-   2. installs and starts Tailscale if it is missing. If this computer is not signed in to
-      Tailscale yet, it shows a link: open it and sign in with the same account as your other
-      computers;
-   3. downloads the newest Setu and checks the download is not damaged (SHA-256);
-   4. installs Setu for you only, in `~/.local/bin`, adds it to the app menu (on Omarchy:
-      `Super + Space`, type *Setu*) and opens it.
+   </details>
+
+   <details>
+   <summary><b>🍎 macOS</b></summary>
+
+   Not available yet. Setu runs on Windows and Linux for now.
+
+   </details>
+
+   <details>
+   <summary><b>What the Linux command does, and its options</b></summary>
+
+   1. Installs the few libraries Setu's window needs, with pacman, apt or dnf.
+   2. Installs and starts Tailscale if it is missing, and shows the sign-in link if needed.
+   3. Downloads the newest Setu and checks the download is not damaged (SHA-256).
+   4. Installs Setu for you only, in `~/.local/bin`, adds it to the app menu and opens it.
 
    Options go after `bash -s --`, for example
    `curl -fsSL …/install-linux.sh | bash -s -- --no-autostart`:
    `--no-autostart` (do not start Setu at login), `--no-deps` (skip steps 1 and 2) and
    `--uninstall` (remove Setu; your rules, settings and files stay). Want to read it first? It is
    [install-linux.sh](install-linux.sh), about 130 lines.
+
+   </details>
 
    Both start Setu at sign-in, in the background. Setu syncs only while it runs: it copies the
    files, sets up new choices, pairs your computers, checks the copies, pauses syncing on a
@@ -252,6 +292,22 @@ flowchart LR
 No. Files go directly between your computers through Syncthing, over Tailscale. Your Brahma
 server only holds your sync choices and each computer's status, encrypted so the server cannot
 read them.
+</details>
+
+<details>
+<summary><b>I moved or renamed synced folders. Will Setu copy them again?</b></summary>
+
+No. Setu notices a synced folder at a new place and shows **You moved … synced folders**.
+Press **Check moves…**, keep the folders ticked, press **Move these**, then **Review** and
+**Start syncing**. The other computer renames its copy the same way: nothing is copied again
+and no file is doubled. Until you confirm, the moved folder stays paused.
+</details>
+
+<details>
+<summary><b>Setu says "Connecting…" when it starts</b></summary>
+
+That is normal for a few seconds while the sync engine starts. Your folder is still set, so
+Setu does not ask for it again. If it stays, quit Setu from the tray and start it again.
 </details>
 
 <details>

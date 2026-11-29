@@ -198,6 +198,9 @@ func enforce(cfg config.Wrapper, myID protocol.DeviceID, a StartArgs, fresh bool
 		o.AutoUpgradeIntervalH = 0
 		o.CREnabled = false
 		o.StartBrowser = false
+		// Syncthing lowers the priority of the process it runs in. Here that process is Setu
+		// itself, so the window would slow down too whenever the computer is busy.
+		o.SetLowPriority = false
 		if fresh && a.Name != "" {
 			for i := range c.Devices {
 				if c.Devices[i].DeviceID == myID {

@@ -12,6 +12,7 @@ pub mod index;
 pub mod local;
 pub mod mesh;
 pub mod migrate;
+pub mod moves;
 pub mod pipe;
 pub mod preview;
 pub mod progress;

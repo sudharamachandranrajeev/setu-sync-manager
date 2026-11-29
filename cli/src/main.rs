@@ -626,6 +626,9 @@ fn print_plan(plan: &Plan) {
             Action::Add { id, path, folder_type, files_only, .. } => {
                 say!("  add     {id}  {path}  [{folder_type}{}]", if *files_only { ", chosen files only" } else { "" })
             }
+            Action::Move { id, from, path, rename, .. } => {
+                say!("  move    {id}  {from} -> {path}  ({})", if *rename { "renamed here, nothing copied" } else { "already there" })
+            }
         }
     }
     for w in &plan.warnings {

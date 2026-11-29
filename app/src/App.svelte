@@ -2,10 +2,11 @@
   import { onMount } from 'svelte'
   import { SvelteMap } from 'svelte/reactivity'
   import { listen } from '@tauri-apps/api/event'
-  import { api, type EngineStatus, type Update, type Flow, type FolderCheck, type NodeView, type PlanView, type Report, type Snapshot, type View } from './lib/api'
+  import { api, type EngineStatus, type Update, type Flow, type Moved, type NodeView, type PlanView, type Report, type Snapshot, type View } from './lib/api'
   import DirPicker from './lib/DirPicker.svelte'
   import FirstSync from './lib/FirstSync.svelte'
   import LeaveOut from './lib/LeaveOut.svelte'
+  import MovedSheet from './lib/MovedSheet.svelte'
   import PlanSheet from './lib/PlanSheet.svelte'
   import ProgressSheet, { pauseChoices, type PauseHow } from './lib/ProgressSheet.svelte'
   import TransferBar from './lib/TransferBar.svelte'
@@ -30,7 +31,11 @@
   let role = $state<'same' | 'backup'>('same')
   let guide = $state(false)
   let trust = $state<TrustTab | null>(null)
-  let checks = $state<FolderCheck[] | null>(null)
+  /** The folders' state, from the live progress snapshot (no extra questions to the engine). */
+  const checks = $derived(snap?.folders ?? null)
+  /** Folders moved by hand, waiting for the person to confirm. */
+  let moved = $state<Moved[]>([])
+  let showMoved = $state(false)
   let pauseMenu = $state(false)
   let moreMenu = $state(false)
   /** Copy progress, sent by Setu every few seconds. */
@@ -185,19 +190,26 @@
     // Until the engine runs, the engine card says why; its "not running" errors add nothing.
     error = engine.state === 'running' ? v.message : null
     if (v.stage === 'ready') {
+      if (!moved.length) lookForMoves()
       await reloadOpen()
       if (!limits) api.limits().then((l) => (limits = l), () => {})
     }
   }
 
-  /** Copy progress, read from Syncthing every few seconds. */
-  async function poll() {
-    if (view?.stage !== 'ready' || document.hidden) return
+  /** Setu folders moved by hand on this computer, looked for once the setup is open. */
+  async function lookForMoves() {
+    if (view?.stage !== 'ready') return
     try {
-      checks = await api.verify(false)
+      moved = await api.moved()
     } catch {
-      checks = null
+      moved = []
     }
+  }
+
+  /** While Setu cannot open its setup yet (engine starting, Brahma busy), try again. */
+  function retryConnecting() {
+    if (view?.stage !== 'connecting' || document.hidden) return
+    api.refresh().then(boot).catch(() => {})
   }
 
   function onEngine(e: EngineStatus) {
@@ -211,8 +223,7 @@
     api.state().then(boot).catch(fail)
     api.autostart().then((on) => (autoStart = on), () => {})
     api.version().then((v) => (version = v), () => {})
-    const timer = setInterval(poll, 8000)
-    setTimeout(poll, 1500)
+    const timer = setInterval(retryConnecting, 5000)
     api.progress().then((s) => (snap = s ?? snap), () => {})
     // The tray menu opens a sheet directly.
     const offs = [
@@ -345,9 +356,25 @@
     }
   }
 
+  /** Refresh pressed by the person: also list every file again. */
+  async function acceptMoves(list: [string, string][]) {
+    busy = true
+    try {
+      await boot(await api.acceptMoves(list))
+      showMoved = false
+      moved = moved.filter((m) => !list.some(([f]) => f === m.from))
+      say(`${list.length} move${list.length === 1 ? '' : 's'} added to your choices. Press Review, then Start syncing.`)
+    } catch (e) {
+      fail(e)
+    } finally {
+      busy = false
+    }
+  }
+
   async function refresh() {
     try {
-      await boot(await api.refresh())
+      moved = []
+      await boot(await api.refresh(true))
     } catch (e) {
       fail(e)
     }
@@ -621,7 +648,7 @@
     }
     if (!checks || !other) return null
     if (checks.length === 0) return { text: 'Nothing syncs yet. Press Quick setup to choose what to copy.', tone: 'wait' }
-    if (checks.some((c) => c.errors.length)) return { text: 'Some files could not be copied. Press to see which.', tone: 'bad' }
+    if (checks.some((c) => c.error)) return { text: 'Some files could not be copied. Press to see which.', tone: 'bad' }
     if (revState && revState.me !== 'ok') return null
     if (revState?.otherHeld) return { text: `${there} needs you: the new choices would replace or remove many files there, so open Setu on ${there} to check them.`, tone: 'wait' }
     if (revState && revState.other !== 'ok') return { text: `${there} is setting up the new choices. It does this by itself when it is on.`, tone: 'busy' }
@@ -629,12 +656,12 @@
     const needFiles = checks.reduce((s, c) => s + c.needFiles, 0)
     const needBytes = checks.reduce((s, c) => s + c.needBytes, 0)
     if (needFiles) return { text: `Copying to this computer: ${needFiles.toLocaleString()} files (${bytes(needBytes)}) left.`, tone: 'busy' }
-    const behind = checks.filter((c) => c.otherCompletion !== null && c.otherCompletion < 100)
+    const behind = checks.filter((c) => !c.paused && c.otherCompletion !== null && c.otherCompletion < 100)
     if (behind.length) {
       const pct = Math.floor(Math.min(...behind.map((c) => c.otherCompletion ?? 100)))
       return { text: `Copying to ${there}: ${pct}% done.`, tone: 'busy' }
     }
-    if (checks.some((c) => c.state !== 'idle')) return { text: 'Looking for changes…', tone: 'busy' }
+    if (checks.some((c) => !c.paused && c.state !== 'idle')) return { text: 'Looking for changes…', tone: 'busy' }
     return { text: `✓ All copied. Both computers have the same files in ${checks.length === 1 ? 'the synced folder' : `all ${checks.length} synced folders`}.`, tone: 'ok' }
   })
 </script>
@@ -646,6 +673,7 @@
     <div class="brand">
       <img src="/favicon.svg" alt="" width="26" height="26" />
       <span class="word">Setu</span>
+      {#if version}<span class="ver" title="Setu version {version}">v{version}</span>{/if}
     </div>
     {#if view?.stage === 'ready' && me && other}
       <div class="link">
@@ -742,6 +770,12 @@
       <button class="btn" onclick={() => pause(null)}>Resume now</button>
     </div>
   {/if}
+  {#if view?.stage === 'ready' && moved.length}
+    <div class="banner warn" role="status">
+      <span>You moved {moved.length === 1 ? 'a synced folder' : `${moved.length} synced folders`}. Setu keeps {moved.length === 1 ? 'it' : 'them'} paused so nothing is copied twice.</span>
+      <button class="btn" onclick={() => (showMoved = true)}>Check moves…</button>
+    </div>
+  {/if}
   {#if view?.stage === 'ready' && view.watch && view.watch.running && !view.watch.gateOpen && view.watch.reason !== 'you paused syncing'}
     <div class="banner warn">
       <span>Copying is on hold: {view.watch.reason?.replace('you paused syncing, ', '')}. It starts again by itself when the connection is suitable.</span>
@@ -808,6 +842,14 @@
     </div>
   {:else if !view}
     <div class="center muted">Starting…</div>
+  {:else if view.stage === 'connecting'}
+    <div class="center">
+      <div class="card">
+        <h1>Connecting…</h1>
+        <p class="muted">Setu is opening your sync choices. Your folder is still set; this usually takes a few seconds.</p>
+        {#if view.message}<p class="muted small">Waiting for: {view.message}</p>{/if}
+      </div>
+    </div>
   {:else if view.stage === 'setup'}
     <div class="center">
       <div class="card">
@@ -1064,6 +1106,9 @@
       onclose={() => (guide = false)}
       onreview={review}
     />
+  {/if}
+  {#if showMoved && moved.length}
+    <MovedSheet list={moved} {there} {busy} onclose={() => (showMoved = false)} onaccept={acceptMoves} />
   {/if}
   {#if plan && me && other}
     <PlanSheet view={plan} {me} {there} {busy} onclose={() => (plan = null)} onapply={apply} />
@@ -1540,6 +1585,12 @@
   }
   .bar.live {
     background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  }
+  .ver {
+    margin-left: 6px;
+    font-size: 11px;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
   }
   .menuwrap {
     position: relative;

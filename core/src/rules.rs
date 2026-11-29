@@ -11,6 +11,9 @@ use crate::Error;
 
 pub const FORMAT: &str = "setu-rules";
 pub const VERSION: u32 = 1;
+/// Rules with moved folders (`RuleSet::ids`). Setu before 0.1.0-alpha.9 does not know about
+/// kept IDs and would copy a moved folder again, so it must refuse these rules.
+pub const VERSION_MOVES: u32 = 2;
 /// How many computers one set of rules can name.
 pub const MAX_DEVICES: usize = 8;
 
@@ -184,6 +187,12 @@ pub struct RuleSet {
     pub rules: BTreeMap<String, Rule>,
     #[serde(default)]
     pub always_ignore: Vec<String>,
+    /// Folder IDs kept across a move: rule path to the Syncthing folder ID it had before it was
+    /// moved. Without an entry a folder's ID comes from its path (`compile::folder_id`). Keeping
+    /// the ID keeps Syncthing's file index, so a moved folder is renamed on each computer
+    /// instead of being copied again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ids: BTreeMap<String, String>,
 }
 
 impl RuleSet {
@@ -197,6 +206,7 @@ impl RuleSet {
             root: Mode::Off,
             rules: BTreeMap::new(),
             always_ignore: DEFAULT_ALWAYS_IGNORE.iter().map(|s| s.to_string()).collect(),
+            ids: BTreeMap::new(),
         }
     }
 
@@ -215,8 +225,19 @@ impl RuleSet {
         if self.format != FORMAT {
             return bad(format!("not a Setu rules file (format {:?})", self.format));
         }
-        if self.version != VERSION {
+        if self.version != VERSION && self.version != VERSION_MOVES {
             return bad(format!("rules version {} is not supported by this Setu", self.version));
+        }
+        if !self.ids.is_empty() && self.version != VERSION_MOVES {
+            return bad("rules with moved folders must be version 2".into());
+        }
+        for (path, id) in &self.ids {
+            if normalize(path)? != *path || path.is_empty() {
+                return bad(format!("{path:?} is not a clean relative path"));
+            }
+            if !id.starts_with(crate::compile::FOLDER_PREFIX) {
+                return bad(format!("{id:?} is not a Setu folder ID"));
+            }
         }
         if self.devices.is_empty() || self.devices.len() > MAX_DEVICES {
             return bad(format!("rules must name 1 to {MAX_DEVICES} computers, found {}", self.devices.len()));
@@ -285,17 +306,75 @@ impl RuleSet {
                 }
             }
         }
-        // Rules below that now repeat what they inherit add nothing.
+        // Rules below that now repeat what they inherit add nothing, except a moved folder's:
+        // it stays its own Syncthing folder so it keeps its ID.
         let redundant: Vec<String> = self
             .rules
             .iter()
-            .filter(|(p, r)| *self.effective(parent(p).unwrap_or("")).0 == r.mode)
+            .filter(|(p, r)| !self.ids.contains_key(*p) && *self.effective(parent(p).unwrap_or("")).0 == r.mode)
             .map(|(p, _)| p.clone())
             .collect();
         for p in redundant {
             self.rules.remove(&p);
         }
+        // A moved folder switched off or back to its folder's choice gives up its kept ID.
+        self.ids.retain(|p, _| self.rules.get(p).is_some_and(|r| r.kind == Kind::Dir && !r.mode.is_off()));
         self.validate().inspect_err(|_| *self = before)
+    }
+
+    /// The Syncthing folder ID for a folder at `rel`: the one it kept from before a move, else
+    /// the one its path gives.
+    pub fn folder_id(&self, rel: &str) -> String {
+        self.ids.get(rel).cloned().unwrap_or_else(|| crate::compile::folder_id(rel))
+    }
+
+    /// Record that the folder at `from` now lives at `to` (both relative to the root). Its rule,
+    /// the rules below it and its Syncthing folder IDs move with it, so every computer renames
+    /// the folder on disk instead of copying it. `ids` gives the folder IDs this computer
+    /// uses now (rel to ID), so a folder keeps exactly the ID its files are indexed under.
+    pub fn move_path(&mut self, from: &str, to: &str, ids: &BTreeMap<String, String>) -> Result<(), Error> {
+        let (from, to) = (normalize(from)?, normalize(to)?);
+        if from.is_empty() || to.is_empty() {
+            return Err(Error::Rules("the whole synced folder cannot be moved inside itself".into()));
+        }
+        if from == to {
+            return Ok(());
+        }
+        let under = |p: &str, base: &str| p == base || p.starts_with(&format!("{base}/"));
+        if under(&to, &from) || under(&from, &to) {
+            return Err(Error::Rules(format!("{from:?} cannot move into itself or its own folder ({to:?})")));
+        }
+        let Some(rule) = self.rules.get(&from) else {
+            return Err(Error::Rules(format!("{from:?} has no choice of its own, so there is nothing to move")));
+        };
+        if rule.kind != Kind::Dir || rule.mode.is_off() {
+            return Err(Error::Rules(format!("{from:?} is not a synced folder")));
+        }
+        if self.rules.keys().any(|p| under(p, &to)) {
+            return Err(Error::Rules(format!("{to:?} already has choices of its own; move it somewhere new")));
+        }
+        let before = self.clone();
+        let rekey = |p: &str| -> Option<String> { under(p, &from).then(|| format!("{to}{}", &p[from.len()..])) };
+        let moved: Vec<(String, Rule)> = self.rules.iter().filter_map(|(p, r)| rekey(p).map(|n| (n, r.clone()))).collect();
+        self.rules.retain(|p, _| !under(p, &from));
+        self.rules.extend(moved);
+        let mut kept: BTreeMap<String, String> = BTreeMap::new();
+        for (p, id) in &self.ids {
+            kept.insert(rekey(p).unwrap_or_else(|| p.clone()), id.clone());
+        }
+        for (p, id) in ids {
+            if let Some(n) = rekey(p) {
+                kept.insert(n, id.clone());
+            }
+        }
+        // Only folders that are still Syncthing folders keep an ID.
+        kept.retain(|p, _| self.rules.get(p).is_some_and(|r| r.kind == Kind::Dir && !r.mode.is_off()));
+        self.ids = kept;
+        if !self.ids.is_empty() {
+            self.version = VERSION_MOVES;
+        }
+        self.validate().inspect_err(|_| *self = before.clone())?;
+        Ok(())
     }
 
     /// Replace the "always left out" list. Entries are trimmed; blanks and repeats are dropped.
@@ -382,6 +461,69 @@ mod tests {
         assert_eq!(rs.effective("a/x"), (&Mode::Both, Some("a")));
         assert_eq!(rs.effective("a/b/c/d.txt"), (&Mode::From(A.into()), Some("a/b/c")));
         assert_eq!(rs.effective("z"), (&Mode::Off, None));
+    }
+
+    fn ids_of(rs: &RuleSet) -> BTreeMap<String, String> {
+        crate::compile::compile(rs).unwrap().into_iter().map(|s| (s.rel, s.id)).collect()
+    }
+
+    #[test]
+    fn a_move_keeps_the_folder_id_and_the_rules_below() {
+        let mut rs = two();
+        rs.set("chanda", Kind::Dir, Some(Mode::Both)).unwrap();
+        rs.set("chanda/out", Kind::Dir, Some(Mode::Off)).unwrap();
+        let old = ids_of(&rs)["chanda"].clone();
+        rs.move_path("chanda", "Chanda/Code", &ids_of(&rs)).unwrap();
+        assert!(!rs.rules.contains_key("chanda"));
+        assert_eq!(rs.rules["Chanda/Code"].mode, Mode::Both);
+        assert_eq!(rs.rules["Chanda/Code/out"].mode, Mode::Off);
+        assert_eq!(rs.folder_id("Chanda/Code"), old);
+        assert_eq!(ids_of(&rs)["Chanda/Code"], old);
+        assert_eq!(rs.version, VERSION_MOVES);
+        // Survives the round trip through the account.
+        assert_eq!(RuleSet::from_json(&rs.to_json()).unwrap(), rs);
+    }
+
+    #[test]
+    fn a_folder_moved_into_another_synced_folder_stays_its_own() {
+        // bhandara-scan moved into bhandara/Scans: both go both ways, but joining bhandara
+        // would send its files again under the new path.
+        let mut rs = two();
+        rs.set("bhandara", Kind::Dir, Some(Mode::Both)).unwrap();
+        rs.set("bhandara-scan", Kind::Dir, Some(Mode::Both)).unwrap();
+        let old = ids_of(&rs)["bhandara-scan"].clone();
+        rs.move_path("bhandara-scan", "bhandara/Scans/bhandara-scan", &ids_of(&rs)).unwrap();
+        let specs = crate::compile::compile(&rs).unwrap();
+        let scan = specs.iter().find(|s| s.rel == "bhandara/Scans/bhandara-scan").expect("still its own folder");
+        assert_eq!(scan.id, old);
+        let outer = specs.iter().find(|s| s.rel == "bhandara").unwrap();
+        assert!(outer.lines.contains(&crate::compile::Line::Exclude("Scans/bhandara-scan".into())));
+        // Another edit does not drop it as "same as its folder".
+        rs.set("bhandara/x", Kind::Dir, Some(Mode::Off)).unwrap();
+        assert!(rs.rules.contains_key("bhandara/Scans/bhandara-scan"));
+    }
+
+    #[test]
+    fn bad_moves_are_refused_and_change_nothing() {
+        let mut rs = two();
+        rs.set("a", Kind::Dir, Some(Mode::Both)).unwrap();
+        rs.set("b", Kind::Dir, Some(Mode::Both)).unwrap();
+        let before = rs.clone();
+        let ids = ids_of(&rs);
+        assert!(rs.move_path("a", "a/inner", &ids).is_err());
+        assert!(rs.move_path("a", "b", &ids).is_err(), "b has choices of its own");
+        assert!(rs.move_path("nothing", "x", &ids).is_err());
+        assert!(rs.move_path("a", "", &ids).is_err());
+        assert_eq!(rs, before);
+    }
+
+    #[test]
+    fn rules_with_moves_need_version_2() {
+        let mut rs = two();
+        rs.ids.insert("x".into(), "setu-f-000000000000".into());
+        assert!(rs.validate().is_err());
+        rs.version = VERSION_MOVES;
+        rs.validate().unwrap();
     }
 
     #[test]

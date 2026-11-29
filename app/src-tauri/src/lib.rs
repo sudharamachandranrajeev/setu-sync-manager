@@ -17,7 +17,6 @@ use serde::Serialize;
 use tauri::Manager;
 use setu_core::apply::{Plan, Report};
 use setu_core::index::Tree;
-use setu_core::compile::folder_id;
 use setu_core::control::now_secs;
 use setu_core::preview::Preview;
 use setu_core::watch;
@@ -40,7 +39,25 @@ struct AppState {
     shown_plan: Option<(Plan, Preview)>,
 }
 
-type State<'a> = tauri::State<'a, Mutex<AppState>>;
+/// Run a command's work on a thread meant for blocking work, never on the threads that answer
+/// the window: scanning the folder or asking the engine can take seconds, and the window must
+/// keep answering meanwhile. A command that panics cannot leave the shared state locked or
+/// half changed: its lock is recovered, the state is reset and the window gets an error.
+async fn with<T: Send + 'static>(app: tauri::AppHandle, f: impl FnOnce(&mut AppState) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Mutex<AppState>>();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut st))) {
+            Ok(r) => r,
+            Err(_) => {
+                *st = AppState::default();
+                Err("Something went wrong inside Setu. It has started that part afresh; please try again.".into())
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +121,8 @@ struct EditView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct View {
-    /// "setup" (choose this computer's folder), "signin" (sign in to the Brahma account), "join"
+    /// "setup" (choose this computer's folder), "connecting" (the folder is chosen but Setu
+    /// cannot open its setup yet; tried again), "signin" (sign in to the Brahma account), "join"
     /// (add this computer to the rules) or "ready".
     stage: &'static str,
     account: Option<AccountView>,
@@ -281,6 +299,12 @@ fn view(st: &mut AppState) -> View {
         watch: None,
     };
     if let Err(e) = open(st) {
+        // Only a computer without its folder chosen is asked for one. Anything else (the engine
+        // still starting, Brahma busy) is shown as "connecting" and tried again: asking for the
+        // folder again would make it look as if the choice was lost.
+        if LocalConfig::load(&config_dir()).is_ok() {
+            v.stage = "connecting";
+        }
         v.message = Some(e);
         return v;
     }
@@ -329,7 +353,7 @@ fn view(st: &mut AppState) -> View {
         holds: w
             .holds
             .iter()
-            .map(|h| HoldView { folder: h.folder.clone(), rel: rels.iter().find(|r| folder_id(r) == h.folder).cloned(), deletes: h.deletes, at: h.at })
+            .map(|h| HoldView { folder: h.folder.clone(), rel: rels.iter().find(|r| working.folder_id(r) == h.folder).cloned(), deletes: h.deletes, at: h.at })
             .collect(),
     });
     v.stage = "ready";
@@ -346,111 +370,127 @@ fn view(st: &mut AppState) -> View {
 }
 
 #[tauri::command]
-async fn state(state: State<'_>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    Ok(view(&mut st))
+async fn state(app: tauri::AppHandle) -> Result<View, String> {
+    with(app, move |st| {
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn refresh(state: State<'_>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    st.session = None;
-    st.local = None;
-    st.remote = None;
-    st.shown_plan = None;
-    Ok(view(&mut st))
-}
-
-#[tauri::command]
-async fn children(state: State<'_>, path: String) -> Result<Vec<NodeView>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    ensure_trees(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    let rules = s.working().map_err(err)?;
-    let empty = Tree::default();
-    let (local, remote) = (st.local.as_ref().unwrap_or(&empty), st.remote.as_ref().unwrap_or(&empty));
-    let side = |t: &Tree, p: &str| {
-        t.get(p).map(|e| if e.dir { let (size, files) = t.total(p); Side { size, files } } else { Side { size: e.size, files: 1 } })
-    };
-    let mut names: Vec<(String, bool)> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for e in local.children(&path).chain(remote.children(&path)) {
-        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_string();
-        if seen.insert(name.clone()) {
-            names.push((name, e.dir));
+/// Read the setup again. `rescan`: also list the folder and the other computer's list again,
+/// which walks every file, so only when the person asks for it.
+async fn refresh(app: tauri::AppHandle, rescan: bool) -> Result<View, String> {
+    with(app, move |st| {
+        st.session = None;
+        if rescan {
+            st.local = None;
+            st.remote = None;
         }
-    }
-    names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-    let inherited = rules.effective(&path).0.to_string();
-    Ok(names
-        .into_iter()
-        .map(|(name, dir)| {
-            let p = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
-            let (eff, from) = rules.effective(&p);
-            NodeView {
-                here: side(local, &p),
-                there: side(remote, &p),
-                explicit: rules.rules.get(&p).map(|r| r.mode.to_string()),
-                effective: eff.to_string(),
-                from: from.map(String::from),
-                inherited: inherited.clone(),
-                name,
-                path: p,
-                dir,
-            }
-        })
-        .collect())
+        st.shown_plan = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn set_rule(state: State<'_>, path: String, dir: bool, mode: Option<String>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    {
+async fn children(app: tauri::AppHandle, path: String) -> Result<Vec<NodeView>, String> {
+    with(app, move |st| {
+        open(st)?;
+        ensure_trees(st)?;
         let s = st.session.as_ref().unwrap();
-        let mut rules = s.working().map_err(err)?;
-        let mode = mode.as_deref().map(Mode::parse).transpose().map_err(err)?;
-        rules.set(&path, if dir { Kind::Dir } else { Kind::File }, mode).map_err(err)?;
-        s.save_draft(rules).map_err(err)?;
-    }
-    st.shown_plan = None;
-    Ok(view(&mut st))
+        let rules = s.working().map_err(err)?;
+        let empty = Tree::default();
+        let (local, remote) = (st.local.as_ref().unwrap_or(&empty), st.remote.as_ref().unwrap_or(&empty));
+        let side = |t: &Tree, p: &str| {
+            t.get(p).map(|e| if e.dir { let (size, files) = t.total(p); Side { size, files } } else { Side { size: e.size, files: 1 } })
+        };
+        let mut names: Vec<(String, bool)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for e in local.children(&path).chain(remote.children(&path)) {
+            let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_string();
+            if seen.insert(name.clone()) {
+                names.push((name, e.dir));
+            }
+        }
+        names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        let inherited = rules.effective(&path).0.to_string();
+        Ok(names
+            .into_iter()
+            .map(|(name, dir)| {
+                let p = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+                let (eff, from) = rules.effective(&p);
+                NodeView {
+                    here: side(local, &p),
+                    there: side(remote, &p),
+                    explicit: rules.rules.get(&p).map(|r| r.mode.to_string()),
+                    effective: eff.to_string(),
+                    from: from.map(String::from),
+                    inherited: inherited.clone(),
+                    name,
+                    path: p,
+                    dir,
+                }
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_rule(app: tauri::AppHandle, path: String, dir: bool, mode: Option<String>) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        {
+            let s = st.session.as_ref().unwrap();
+            let mut rules = s.working().map_err(err)?;
+            let mode = mode.as_deref().map(Mode::parse).transpose().map_err(err)?;
+            rules.set(&path, if dir { Kind::Dir } else { Kind::File }, mode).map_err(err)?;
+            s.save_draft(rules).map_err(err)?;
+        }
+        st.shown_plan = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// One choice for many items at once (`[path, is folder]`). All or nothing: if one item can't
 /// take the choice, nothing changes and the error names it.
 #[tauri::command]
-async fn set_rules(state: State<'_>, items: Vec<(String, bool)>, mode: Option<String>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    {
-        let s = st.session.as_ref().unwrap();
-        let mut rules = s.working().map_err(err)?;
-        let mode = mode.as_deref().map(Mode::parse).transpose().map_err(err)?;
-        for (path, dir) in &items {
-            rules.set(path, if *dir { Kind::Dir } else { Kind::File }, mode.clone()).map_err(|e| format!("{path}: {e}"))?;
+async fn set_rules(app: tauri::AppHandle, items: Vec<(String, bool)>, mode: Option<String>) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        {
+            let s = st.session.as_ref().unwrap();
+            let mut rules = s.working().map_err(err)?;
+            let mode = mode.as_deref().map(Mode::parse).transpose().map_err(err)?;
+            for (path, dir) in &items {
+                rules.set(path, if *dir { Kind::Dir } else { Kind::File }, mode.clone()).map_err(|e| format!("{path}: {e}"))?;
+            }
+            s.save_draft(rules).map_err(err)?;
         }
-        s.save_draft(rules).map_err(err)?;
-    }
-    st.shown_plan = None;
-    Ok(view(&mut st))
+        st.shown_plan = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn set_leave_out(state: State<'_>, list: Vec<String>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    {
-        let s = st.session.as_ref().unwrap();
-        let mut rules = s.working().map_err(err)?;
-        rules.set_always_ignore(&list).map_err(err)?;
-        s.save_draft(rules).map_err(err)?;
-    }
-    st.shown_plan = None;
-    // The list changes what the folder view counts.
-    st.local = None;
-    Ok(view(&mut st))
+async fn set_leave_out(app: tauri::AppHandle, list: Vec<String>) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        {
+            let s = st.session.as_ref().unwrap();
+            let mut rules = s.working().map_err(err)?;
+            rules.set_always_ignore(&list).map_err(err)?;
+            s.save_draft(rules).map_err(err)?;
+        }
+        st.shown_plan = None;
+        // The list changes what the folder view counts.
+        st.local = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Pause syncing on this computer until `until` (Unix seconds; 0 = until resumed), or resume
@@ -468,23 +508,27 @@ pub(crate) fn pause_until(until: Option<u64>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn set_pause(state: State<'_>, until: Option<u64>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    pause_until(until)?;
-    st.session = None;
-    Ok(view(&mut st))
+async fn set_pause(app: tauri::AppHandle, until: Option<u64>) -> Result<View, String> {
+    with(app, move |st| {
+        pause_until(until)?;
+        st.session = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Pause or resume one synced folder on this computer.
 #[tauri::command]
-async fn pause_folder(state: State<'_>, folder: String, pause: bool) -> Result<(), String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    watch::set_folder_paused(&s.dir, &s.client, &folder, pause).map_err(err)?;
-    // The session holds a copy of local.json.
-    st.session = None;
-    Ok(())
+async fn pause_folder(app: tauri::AppHandle, folder: String, pause: bool) -> Result<(), String> {
+    with(app, move |st| {
+        open(st)?;
+        let s = st.session.as_ref().unwrap();
+        watch::set_folder_paused(&s.dir, &s.client, &folder, pause).map_err(err)?;
+        // The session holds a copy of local.json.
+        st.session = None;
+        Ok(())
+    })
+    .await
 }
 
 /// The latest copy progress (`null` until the first reading, a few seconds after start).
@@ -494,90 +538,104 @@ async fn progress(live: tauri::State<'_, live::Live>) -> Result<Option<setu_core
 }
 
 #[tauri::command]
-async fn set_quiet_progress(state: State<'_>, quiet: bool) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    let dir = config_dir();
-    let mut cfg = LocalConfig::load(&dir).map_err(err)?;
-    cfg.quiet_progress = quiet;
-    cfg.save(&dir).map_err(err)?;
-    st.session = None;
-    Ok(view(&mut st))
+async fn set_quiet_progress(app: tauri::AppHandle, quiet: bool) -> Result<View, String> {
+    with(app, move |st| {
+        let dir = config_dir();
+        let mut cfg = LocalConfig::load(&dir).map_err(err)?;
+        cfg.quiet_progress = quiet;
+        cfg.save(&dir).map_err(err)?;
+        st.session = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Syncthing's speed limits on this computer, in KiB/s (0 = no limit): (download, upload).
 #[tauri::command]
-async fn limits(state: State<'_>) -> Result<(u64, u64), String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let o = st.session.as_ref().unwrap().client.options().map_err(err)?;
-    Ok((o["maxRecvKbps"].as_u64().unwrap_or(0), o["maxSendKbps"].as_u64().unwrap_or(0)))
+async fn limits(app: tauri::AppHandle) -> Result<(u64, u64), String> {
+    with(app, move |st| {
+        open(st)?;
+        let o = st.session.as_ref().unwrap().client.options().map_err(err)?;
+        Ok((o["maxRecvKbps"].as_u64().unwrap_or(0), o["maxSendKbps"].as_u64().unwrap_or(0)))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn set_limits(state: State<'_>, down: u64, up: u64) -> Result<(u64, u64), String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let c = &st.session.as_ref().unwrap().client;
-    c.patch_options(&serde_json::json!({ "maxRecvKbps": down, "maxSendKbps": up })).map_err(err)?;
-    Ok((down, up))
+async fn set_limits(app: tauri::AppHandle, down: u64, up: u64) -> Result<(u64, u64), String> {
+    with(app, move |st| {
+        open(st)?;
+        let c = &st.session.as_ref().unwrap().client;
+        c.patch_options(&serde_json::json!({ "maxRecvKbps": down, "maxSendKbps": up })).map_err(err)?;
+        Ok((down, up))
+    })
+    .await
 }
 
 /// Show a folder in the file manager: this computer's folder or a folder inside it.
 #[tauri::command]
-async fn open_path(state: State<'_>, path: Option<String>) -> Result<(), String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let root = st.session.as_ref().unwrap().local.root.clone();
-    let p = path.map(PathBuf::from).unwrap_or_else(|| root.clone());
-    // Only folders Setu looks after. Resolve both first, so `..` or a link can't step outside.
-    let inside = match (p.canonicalize(), root.canonicalize()) {
-        (Ok(c), Ok(r)) => c.starts_with(r) && c.is_dir(),
-        _ => false,
-    };
-    if !inside {
-        return Err(format!("{} is not a folder inside {}", p.display(), root.display()));
-    }
-    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    std::process::Command::new(opener).arg(&p).spawn().map_err(|e| format!("{opener}: {e}"))?;
-    Ok(())
+async fn open_path(app: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
+    with(app, move |st| {
+        open(st)?;
+        let root = st.session.as_ref().unwrap().local.root.clone();
+        let p = path.map(PathBuf::from).unwrap_or_else(|| root.clone());
+        // Only folders Setu looks after. Resolve both first, so `..` or a link can't step outside.
+        let inside = match (p.canonicalize(), root.canonicalize()) {
+            (Ok(c), Ok(r)) => c.starts_with(r) && c.is_dir(),
+            _ => false,
+        };
+        if !inside {
+            return Err(format!("{} is not a folder inside {}", p.display(), root.display()));
+        }
+        let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+        std::process::Command::new(opener).arg(&p).spawn().map_err(|e| format!("{opener}: {e}"))?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn discard(state: State<'_>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.session.as_ref().unwrap().discard_draft().map_err(err)?;
-    st.shown_plan = None;
-    Ok(view(&mut st))
+async fn discard(app: tauri::AppHandle) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().discard_draft().map_err(err)?;
+        st.shown_plan = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn plan(state: State<'_>) -> Result<PlanView, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    // The preview must use the folder as it is now, and the newest list from the other side.
-    st.local = None;
-    st.remote = None;
-    ensure_trees(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    let (rules, plan) = s.plan().map_err(err)?;
-    let shared = s.shared().map_err(err)?;
-    let edits = edits(shared.as_ref(), &rules);
-    let leave_out = leave_out_edits(shared.as_ref(), &rules);
-    let empty = Tree::default();
-    let here = st.local.as_ref().unwrap_or(&empty);
-    let there = st.remote.as_ref().map(|t| (t, st.remote_root.as_deref()));
-    let preview = s.preview(&rules, &plan, here, there);
-    st.shown_plan = Some((plan.clone(), preview.clone()));
-    Ok(PlanView { plan, preview, edits, leave_out })
+async fn plan(app: tauri::AppHandle) -> Result<PlanView, String> {
+    with(app, move |st| {
+        open(st)?;
+        // The preview must use the folder as it is now, and the newest list from the other side.
+        st.local = None;
+        st.remote = None;
+        ensure_trees(st)?;
+        let s = st.session.as_ref().unwrap();
+        let (rules, plan) = s.plan().map_err(err)?;
+        let shared = s.shared().map_err(err)?;
+        let edits = edits(shared.as_ref(), &rules);
+        let leave_out = leave_out_edits(shared.as_ref(), &rules);
+        let empty = Tree::default();
+        let here = st.local.as_ref().unwrap_or(&empty);
+        let there = st.remote.as_ref().map(|t| (t, st.remote_root.as_deref()));
+        let preview = s.preview(&rules, &plan, here, there);
+        st.shown_plan = Some((plan.clone(), preview.clone()));
+        Ok(PlanView { plan, preview, edits, leave_out })
+    })
+    .await
 }
 
 #[tauri::command]
-async fn apply(state: State<'_>, guard_confirmed: bool) -> Result<Report, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let (plan, preview) = st.shown_plan.take().ok_or("review the plan first")?;
-    st.session.as_ref().unwrap().apply(&plan, &preview, guard_confirmed).map_err(err)
+async fn apply(app: tauri::AppHandle, guard_confirmed: bool) -> Result<Report, String> {
+    with(app, move |st| {
+        open(st)?;
+        let (plan, preview) = st.shown_plan.take().ok_or("review the plan first")?;
+        st.session.as_ref().unwrap().apply(&plan, &preview, guard_confirmed).map_err(err)
+    })
+    .await
 }
 
 /// Native "choose a folder" window for the setup screen. The page gets only the chosen path,
@@ -594,40 +652,46 @@ async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-async fn init(state: State<'_>, root: String) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    let root = PathBuf::from(root.trim());
-    if !root.is_absolute() || !root.is_dir() {
-        return Err(format!("{} is not an existing folder", root.display()));
-    }
-    LocalConfig { root, ..Default::default() }.save(&config_dir()).map_err(err)?;
-    *st = AppState::default();
-    Ok(view(&mut st))
+async fn init(app: tauri::AppHandle, root: String) -> Result<View, String> {
+    with(app, move |st| {
+        let root = PathBuf::from(root.trim());
+        if !root.is_absolute() || !root.is_dir() {
+            return Err(format!("{} is not an existing folder", root.display()));
+        }
+        LocalConfig { root, ..Default::default() }.save(&config_dir()).map_err(err)?;
+        *st = AppState::default();
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Sign in to the Brahma account. "recovery-key-needed" when the password was reset and the
 /// recovery key must unlock the data.
 #[tauri::command]
-async fn sign_in(state: State<'_>, server: String, email: String, password: String) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    match s.hub.sign_in(server.trim(), email.trim(), &password) {
-        Err(Error::RecoveryKeyNeeded) => return Err("recovery-key-needed".into()),
-        r => r.map_err(err)?,
-    }
-    after_sign_in(s);
-    Ok(view(&mut st))
+async fn sign_in(app: tauri::AppHandle, server: String, email: String, password: String) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        let s = st.session.as_ref().unwrap();
+        match s.hub.sign_in(server.trim(), email.trim(), &password) {
+            Err(Error::RecoveryKeyNeeded) => return Err("recovery-key-needed".into()),
+            r => r.map_err(err)?,
+        }
+        after_sign_in(s);
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn recovery(state: State<'_>, key: String) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    s.hub.unlock_with_recovery_key(key.trim()).map_err(err)?;
-    after_sign_in(s);
-    Ok(view(&mut st))
+async fn recovery(app: tauri::AppHandle, key: String) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        let s = st.session.as_ref().unwrap();
+        s.hub.unlock_with_recovery_key(key.trim()).map_err(err)?;
+        after_sign_in(s);
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Keep Syncthing on the tailnet and fetch the account's rows. Problems here are not fatal:
@@ -642,20 +706,24 @@ fn after_sign_in(s: &Session) {
 }
 
 #[tauri::command]
-async fn sign_out(state: State<'_>) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.session.as_ref().unwrap().hub.sign_out().map_err(err)?;
-    Ok(view(&mut st))
+async fn sign_out(app: tauri::AppHandle) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().hub.sign_out().map_err(err)?;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Add this computer to the rules. `receive_only`: a backup copy that never sends changes.
 #[tauri::command]
-async fn join(state: State<'_>, receive_only: bool) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.session.as_ref().unwrap().join(receive_only).map_err(err)?;
-    Ok(view(&mut st))
+async fn join(app: tauri::AppHandle, receive_only: bool) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().join(receive_only).map_err(err)?;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// Ask the helper to fetch new rules and check the copies now.
@@ -679,54 +747,60 @@ struct AccuracyRow {
 
 /// The last content check: per top folder, does each other computer hold the same files?
 #[tauri::command]
-async fn accuracy(state: State<'_>) -> Result<Vec<AccuracyRow>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    let all = s.hub.devices().map_err(err)?;
-    let Some(me) = all.iter().find(|d| d.id == s.ctx.me) else { return Ok(Vec::new()) };
-    Ok(me
-        .digests
-        .iter()
-        .map(|(top, mine)| AccuracyRow {
-            top: top.clone(),
-            files: mine.files,
-            bytes: mine.bytes,
-            checked_at: mine.at,
-            others: all
-                .iter()
-                .filter(|d| d.id != me.id)
-                .map(|d| {
-                    let word = match d.digests.get(top) {
-                        None => "unchecked",
-                        Some(g) if g.hash == mine.hash => "same",
-                        Some(g) if g.settled && mine.settled => "differs",
-                        Some(_) => "syncing",
-                    };
-                    (d.id.clone(), d.name.clone(), word)
-                })
-                .collect(),
-        })
-        .collect())
+async fn accuracy(app: tauri::AppHandle) -> Result<Vec<AccuracyRow>, String> {
+    with(app, move |st| {
+        open(st)?;
+        let s = st.session.as_ref().unwrap();
+        let all = s.hub.devices().map_err(err)?;
+        let Some(me) = all.iter().find(|d| d.id == s.ctx.me) else { return Ok(Vec::new()) };
+        Ok(me
+            .digests
+            .iter()
+            .map(|(top, mine)| AccuracyRow {
+                top: top.clone(),
+                files: mine.files,
+                bytes: mine.bytes,
+                checked_at: mine.at,
+                others: all
+                    .iter()
+                    .filter(|d| d.id != me.id)
+                    .map(|d| {
+                        let word = match d.digests.get(top) {
+                            None => "unchecked",
+                            Some(g) if g.hash == mine.hash => "same",
+                            Some(g) if g.settled && mine.settled => "differs",
+                            Some(_) => "syncing",
+                        };
+                        (d.id.clone(), d.name.clone(), word)
+                    })
+                    .collect(),
+            })
+            .collect())
+    })
+    .await
 }
 
 /// Files that differ from another computer in one top folder, or `None` while its list is on
 /// the way.
 #[tauri::command]
-async fn differences(state: State<'_>, device: String, top: String) -> Result<Option<Vec<Mismatch>>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    Ok(st.session.as_ref().unwrap().mismatches(&device, &top))
+async fn differences(app: tauri::AppHandle, device: String, top: String) -> Result<Option<Vec<Mismatch>>, String> {
+    with(app, move |st| {
+        open(st)?;
+        Ok(st.session.as_ref().unwrap().mismatches(&device, &top))
+    })
+    .await
 }
 
 /// Remove sync leftovers identical to their file now.
 #[tauri::command]
-async fn tidy_now(state: State<'_>) -> Result<Vec<Removed>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let r = st.session.as_ref().unwrap().tidy().map_err(err)?;
-    st.local = None;
-    Ok(r)
+async fn tidy_now(app: tauri::AppHandle) -> Result<Vec<Removed>, String> {
+    with(app, move |st| {
+        open(st)?;
+        let r = st.session.as_ref().unwrap().tidy().map_err(err)?;
+        st.local = None;
+        Ok(r)
+    })
+    .await
 }
 
 /// What tidy removed, newest first.
@@ -738,79 +812,119 @@ async fn tidy_log() -> Result<Vec<Removed>, String> {
 }
 
 #[tauri::command]
-async fn undo_tidy(state: State<'_>, path: String) -> Result<Vec<Removed>, String> {
-    let mut st = state.lock().unwrap();
-    setu_core::tidy::undo(&config_dir(), std::path::Path::new(&path)).map_err(err)?;
-    st.local = None;
-    let mut log = setu_core::tidy::read_log(&config_dir());
-    log.reverse();
-    Ok(log)
+async fn undo_tidy(app: tauri::AppHandle, path: String) -> Result<Vec<Removed>, String> {
+    with(app, move |st| {
+        setu_core::tidy::undo(&config_dir(), std::path::Path::new(&path)).map_err(err)?;
+        st.local = None;
+        let mut log = setu_core::tidy::read_log(&config_dir());
+        log.reverse();
+        Ok(log)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn set_allow(state: State<'_>, what: String, on: bool) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    let dir = config_dir();
-    let mut cfg = LocalConfig::load(&dir).map_err(err)?;
-    match what.as_str() {
-        "metered" => cfg.allow_metered = on,
-        "relay" => cfg.allow_relay = on,
-        _ => return Err(format!("unknown setting {what}")),
-    }
-    cfg.save(&dir).map_err(err)?;
-    st.session = None;
-    Ok(view(&mut st))
+async fn set_allow(app: tauri::AppHandle, what: String, on: bool) -> Result<View, String> {
+    with(app, move |st| {
+        let dir = config_dir();
+        let mut cfg = LocalConfig::load(&dir).map_err(err)?;
+        match what.as_str() {
+            "metered" => cfg.allow_metered = on,
+            "relay" => cfg.allow_relay = on,
+            _ => return Err(format!("unknown setting {what}")),
+        }
+        cfg.save(&dir).map_err(err)?;
+        st.session = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn resume(state: State<'_>, folder: String) -> Result<View, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let s = st.session.as_ref().unwrap();
-    watch::release_hold(&s.dir, &s.client, &folder).map_err(err)?;
-    Ok(view(&mut st))
+async fn resume(app: tauri::AppHandle, folder: String) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        let s = st.session.as_ref().unwrap();
+        watch::release_hold(&s.dir, &s.client, &folder).map_err(err)?;
+        Ok(view(st))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn conflicts(state: State<'_>) -> Result<Vec<Conflict>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.local = None;
-    ensure_trees(&mut st)?;
-    st.session.as_ref().unwrap().conflicts(st.local.as_ref().unwrap()).map_err(err)
+async fn conflicts(app: tauri::AppHandle) -> Result<Vec<Conflict>, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.local = None;
+        ensure_trees(st)?;
+        st.session.as_ref().unwrap().conflicts(st.local.as_ref().unwrap()).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn keep(state: State<'_>, copy: String, keep_copy: bool) -> Result<Vec<Conflict>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.session.as_ref().unwrap().resolve(&copy, keep_copy).map_err(err)?;
-    st.local = None;
-    ensure_trees(&mut st)?;
-    st.session.as_ref().unwrap().conflicts(st.local.as_ref().unwrap()).map_err(err)
+async fn keep(app: tauri::AppHandle, copy: String, keep_copy: bool) -> Result<Vec<Conflict>, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().resolve(&copy, keep_copy).map_err(err)?;
+        st.local = None;
+        ensure_trees(st)?;
+        st.session.as_ref().unwrap().conflicts(st.local.as_ref().unwrap()).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn versions(state: State<'_>) -> Result<Vec<Kept>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.session.as_ref().unwrap().versions().map_err(err)
+async fn versions(app: tauri::AppHandle) -> Result<Vec<Kept>, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().versions().map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn restore(state: State<'_>, folder: String, path: String, version_time: String) -> Result<Restored, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    let r = st.session.as_ref().unwrap().restore(&folder, &path, &version_time).map_err(err)?;
-    st.local = None;
-    Ok(r)
+async fn restore(app: tauri::AppHandle, folder: String, path: String, version_time: String) -> Result<Restored, String> {
+    with(app, move |st| {
+        open(st)?;
+        let r = st.session.as_ref().unwrap().restore(&folder, &path, &version_time).map_err(err)?;
+        st.local = None;
+        Ok(r)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn verify(state: State<'_>, rescan: bool) -> Result<Vec<FolderCheck>, String> {
-    let mut st = state.lock().unwrap();
-    open(&mut st)?;
-    st.session.as_ref().unwrap().verify(rescan).map_err(err)
+async fn verify(app: tauri::AppHandle, rescan: bool) -> Result<Vec<FolderCheck>, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().verify(rescan).map_err(err)
+    })
+    .await
+}
+
+/// Setu folders moved by hand on this computer, and where each went.
+#[tauri::command]
+async fn moved(app: tauri::AppHandle) -> Result<Vec<setu_core::moves::Moved>, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().moved().map_err(err)
+    })
+    .await
+}
+
+/// Put moves (`[from, to]`) into the draft; Review and Start syncing rename them everywhere.
+#[tauri::command]
+async fn accept_moves(app: tauri::AppHandle, moves: Vec<(String, String)>) -> Result<View, String> {
+    with(app, move |st| {
+        open(st)?;
+        st.session.as_ref().unwrap().accept_moves(&moves).map_err(err)?;
+        st.shown_plan = None;
+        // The folder view lists the files at their new places.
+        st.local = None;
+        Ok(view(st))
+    })
+    .await
 }
 
 /// What the sync engine is doing (starting, waiting for Tailscale, an old setup to move, …).
@@ -974,7 +1088,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             state, refresh, children, set_rule, set_rules, set_leave_out, set_pause, pause_folder, progress, set_quiet_progress, limits, set_limits, open_path,
             discard, plan, apply, init, pick_folder, sign_in, recovery, sign_out, join, check_now, accuracy, differences, tidy_now, tidy_log, undo_tidy, set_allow,
-            resume, conflicts, keep, versions, restore, verify, engine, move_engine, autostart, set_autostart, version, check_update, install_update
+            resume, conflicts, keep, versions, restore, verify, engine, move_engine, autostart, set_autostart, version, check_update, install_update, moved, accept_moves
         ])
         .build(tauri::generate_context!())
         .expect("error while starting Setu")

@@ -90,11 +90,12 @@
         <ul class="acts">
           {#each plan.actions as a (a.kind + a.id)}
             <li>
-              <span class="tag {a.kind}">{a.kind === 'add' ? 'Add' : a.kind === 'update' ? 'Change' : 'Remove'}</span>
+              <span class="tag {a.kind}">{a.kind === 'add' ? 'Add' : a.kind === 'update' ? 'Change' : a.kind === 'move' ? 'Move' : 'Remove'}</span>
               <span class="mono path" title={a.path}>{a.path}</span>
               <span class="muted small">
                 {#if a.kind === 'add'}{typeLabel(a.folderType)}{a.filesOnly ? ', chosen files only' : ''}
                 {:else if a.kind === 'update'}{a.changes.join(', ')}
+                {:else if a.kind === 'move'}{a.rename ? `renamed from ${a.from}; nothing is copied` : 'already moved here; nothing is copied'}
                 {:else}stops syncing; files stay{/if}
               </span>
             </li>

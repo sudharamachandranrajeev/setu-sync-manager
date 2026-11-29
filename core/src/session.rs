@@ -7,7 +7,7 @@
 //! the person there; then it holds and says so.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,7 @@ use crate::control::{now_secs, Control};
 use crate::hub::{DeviceState, Held, Hub};
 use crate::index::{self, Tree};
 use crate::mesh;
+use crate::moves;
 use crate::local::{config_dir, join_rel, write_atomic, LocalConfig};
 use crate::preview::{self, Preview};
 use crate::rules::{Device, Os, RuleSet};
@@ -333,6 +334,22 @@ impl Session {
     /// What applying `rules` does to files, given both lists. Adds a guard reason when folders
     /// would be added but the other computer's list is unknown.
     pub fn preview(&self, rules: &RuleSet, plan: &Plan, here: &index::Tree, there: Option<(&index::Tree, Option<&str>)>) -> Preview {
+        // A moved folder's files are listed under its old path on whichever computer has not
+        // renamed it yet. Count them at the new path, so a move shows as nothing to copy.
+        let moves: Vec<(String, String)> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                apply::Action::Move { rel, from, .. } => Path::new(from)
+                    .strip_prefix(&self.local.root)
+                    .ok()
+                    .map(|r| (r.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"), rel.clone())),
+                _ => None,
+            })
+            .collect();
+        let (here_moved, there_moved) = (moved_tree(here, &moves), there.and_then(|t| moved_tree(t.0, &moves)));
+        let here = here_moved.as_ref().unwrap_or(here);
+        let there = there.map(|(t, r)| (there_moved.as_ref().unwrap_or(t), r));
         let mut p = preview::preview(rules, &self.ctx.me, here, there.map(|t| t.0), there.and_then(|t| t.1).map(|r| r.chars().count()));
         if p.other_unknown && rules.devices.len() > 1 && plan.actions.iter().any(|a| matches!(a, apply::Action::Add { .. })) {
             p.guard.push("The other computer's file list has not arrived, so changes on that side cannot be shown. It arrives by itself while Setu runs there; or confirm to go ahead without it.".into());
@@ -444,8 +461,51 @@ impl Session {
     pub fn other_device(&self, rules: &RuleSet) -> Option<String> {
         rules.devices.keys().find(|id| **id != self.ctx.me).cloned()
     }
+
+    /// Setu folders moved by hand on this computer, and where each went.
+    pub fn moved(&self) -> Result<Vec<moves::Moved>, Error> {
+        let rules = self.working()?;
+        Ok(moves::detect(&self.local.root, &rules, &self.client.folders()?))
+    }
+
+    /// Put the moves `list` (`from`, `to`) into the draft. Review and Start syncing then rename
+    /// the folders on every computer, with nothing copied.
+    pub fn accept_moves(&self, list: &[(String, String)]) -> Result<(), Error> {
+        let mut rules = self.working()?;
+        moves::accept(&mut rules, list)?;
+        self.save_draft(rules)
+    }
+}
+
+/// `t` with paths under each `from` listed under its `to` instead, or `None` when no path moves.
+fn moved_tree(t: &Tree, moves: &[(String, String)]) -> Option<Tree> {
+    let rekey = |p: &str| {
+        moves.iter().find_map(|(from, to)| {
+            if p == from {
+                Some(to.clone())
+            } else {
+                p.strip_prefix(from.as_str()).filter(|r| r.starts_with('/')).map(|r| format!("{to}{r}"))
+            }
+        })
+    };
+    if moves.is_empty() || !t.entries.iter().any(|e| rekey(&e.path).is_some()) {
+        return None;
+    }
+    let mut entries: Vec<index::Entry> = t.entries.iter().map(|e| index::Entry { path: rekey(&e.path).unwrap_or_else(|| e.path.clone()), ..e.clone() }).collect();
+    // A new parent folder (`Project` in `Project/Code`) is listed too, so the tree stays whole.
+    let mut have: std::collections::BTreeSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+    for (_, to) in moves {
+        let mut p = to.as_str();
+        while let Some((parent, _)) = p.rsplit_once('/') {
+            if have.insert(parent.to_string()) {
+                entries.push(index::Entry { path: parent.to_string(), dir: true, size: 0, mtime: 0 });
+            }
+            p = parent;
+        }
+    }
+    Some(Tree::new(entries))
 }
 
 fn same_choices(a: &RuleSet, b: &RuleSet) -> bool {
-    a.root == b.root && a.rules == b.rules && a.always_ignore == b.always_ignore && a.devices == b.devices
+    a.root == b.root && a.rules == b.rules && a.always_ignore == b.always_ignore && a.devices == b.devices && a.ids == b.ids
 }

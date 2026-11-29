@@ -57,7 +57,7 @@ export interface WatchView {
 }
 
 export interface View {
-  stage: 'setup' | 'signin' | 'join' | 'ready'
+  stage: 'setup' | 'connecting' | 'signin' | 'join' | 'ready'
   account: AccountView | null
   /** Computers besides this one and the main other one (or all, before joining). */
   devices: DeviceView[]
@@ -120,6 +120,19 @@ export interface FolderProgress {
   otherNeedFiles: number
   otherCompletion: number | null
   copying: string[]
+  /** Why the folder is stuck, or how many files could not be copied. */
+  error: string | null
+}
+
+/** A Setu folder moved by hand on this computer (found by its .stfolder marker). */
+export interface Moved {
+  id: string
+  /** Where the sync choices have it. */
+  from: string
+  /** Where it is now. */
+  to: string
+  /** Why it cannot be moved as it is, if it cannot. */
+  problem: string | null
 }
 
 export interface Peer {
@@ -181,6 +194,7 @@ export type Action =
   | { kind: 'remove'; id: string; rel: string; path: string }
   | { kind: 'update'; id: string; rel: string; path: string; changes: string[]; folderType: string }
   | { kind: 'add'; id: string; rel: string; path: string; folderType: string; filesOnly: boolean }
+  | { kind: 'move'; id: string; rel: string; from: string; path: string; rename: boolean; folderType: string }
 
 export interface Plan {
   revision: number
@@ -325,7 +339,8 @@ export const api = {
   autostart: () => invoke<boolean>('autostart'),
   setAutostart: (on: boolean) => invoke<boolean>('set_autostart', { on }),
   state: () => invoke<View>('state'),
-  refresh: () => invoke<View>('refresh'),
+  /** `rescan`: also list every file again (slow on a big folder). */
+  refresh: (rescan = false) => invoke<View>('refresh', { rescan }),
   children: (path: string) => invoke<NodeView[]>('children', { path }),
   setRule: (path: string, dir: boolean, mode: string | null) => invoke<View>('set_rule', { path, dir, mode }),
   /** One choice for many items: [path, is folder]. All or nothing. */
@@ -362,4 +377,6 @@ export const api = {
   versions: () => invoke<Kept[]>('versions'),
   restore: (folder: string, path: string, versionTime: string) => invoke<Restored>('restore', { folder, path, versionTime }),
   verify: (rescan: boolean) => invoke<FolderCheck[]>('verify', { rescan }),
+  moved: () => invoke<Moved[]>('moved'),
+  acceptMoves: (moves: [string, string][]) => invoke<View>('accept_moves', { moves }),
 }

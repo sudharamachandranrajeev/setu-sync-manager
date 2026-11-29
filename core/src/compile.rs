@@ -64,7 +64,9 @@ pub fn compile(rs: &RuleSet) -> Result<Vec<FolderSpec>, Vec<Problem>> {
     let eff_parent = |p: &str| rs.effective(parent(p).unwrap_or("")).0.clone();
 
     for (p, r) in &rs.rules {
-        if r.kind == Kind::Dir && !r.mode.is_off() && eff_parent(p) != r.mode {
+        // A moved folder stays its own folder even when it now goes the same way as the folder
+        // around it: joining that folder would copy its files again under the new path.
+        if r.kind == Kind::Dir && !r.mode.is_off() && (eff_parent(p) != r.mode || rs.ids.contains_key(p)) {
             roots.insert(p.clone(), (r.mode.clone(), false));
         }
     }
@@ -152,7 +154,7 @@ pub fn compile(rs: &RuleSet) -> Result<Vec<FolderSpec>, Vec<Problem>> {
             });
         }
         out.push(FolderSpec {
-            id: folder_id(rel),
+            id: rs.folder_id(rel),
             rel: rel.clone(),
             mode: mode.clone(),
             files_only: *is_files_only,

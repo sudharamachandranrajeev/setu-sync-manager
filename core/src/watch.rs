@@ -343,10 +343,6 @@ pub fn notice(title: &str, body: String) -> Notice {
     Notice { title: title.into(), body, bar: None }
 }
 
-/// How often the helper reads copy progress, while copying and while not.
-const PROGRESS_BUSY: Duration = Duration::from_secs(3);
-const PROGRESS_IDLE: Duration = Duration::from_secs(15);
-
 /// Folder errors are repeated by Syncthing on every pull; tell once an hour per folder.
 const ERROR_NOTICE_EVERY: u64 = 3600;
 
@@ -363,10 +359,6 @@ pub fn run(dir: &Path, cfg_loader: impl Fn() -> Result<LocalConfig, Error>, clie
     let mut gate_known = false;
     let mut ticker = crate::helper::Ticker::default();
     let mut by_hand: BTreeSet<String> = BTreeSet::new();
-    let mut meter = crate::progress::Meter::default();
-    let mut announcer = crate::progress::Announcer::default();
-    let mut next_progress = Instant::now();
-    let mut copying = false;
     loop {
         // The Brahma round: shared rules, pairing, applying, content check and tidy.
         if ticker.due(dir) {
@@ -405,28 +397,12 @@ pub fn run(dir: &Path, cfg_loader: impl Fn() -> Result<LocalConfig, Error>, clie
             state.alive_at = now_secs();
             write_state(dir, &state)?;
         }
-        // Copy progress: a notification that updates itself while a big round of copying runs.
-        if Instant::now() >= next_progress {
-            match crate::progress::read(client, &me, now_ms()) {
-                Ok(r) => {
-                    let (snap, finished) = meter.observe(r, !state.gate.open);
-                    copying = snap.active();
-                    let quiet = cfg_loader().is_ok_and(|c| c.quiet_progress);
-                    for n in announcer.notices(&snap, &finished) {
-                        if !quiet {
-                            notify(&n);
-                        }
-                    }
-                }
-                Err(e) => eprintln!("setu watch: progress: {e}"),
-            }
-            next_progress = Instant::now() + if copying { PROGRESS_BUSY } else { PROGRESS_IDLE };
-        }
         // Holds released in the app since the last loop.
         let on_disk = read_state(dir);
         state.holds.retain(|h| on_disk.holds.contains(h));
-        // While copying, come back soon for the next progress reading.
-        match client.events(since, if copying { PROGRESS_BUSY.as_secs() } else { 20 }) {
+        // Copy progress and its notifications are read by Setu's window thread (`live`), once
+        // for both, so the engine is not asked the same costly questions twice.
+        match client.events(since, 20) {
             Ok(evs) => {
                 let mut conflicts = Vec::new();
                 for ev in &evs {

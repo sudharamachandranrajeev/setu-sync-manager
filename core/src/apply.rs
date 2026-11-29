@@ -35,6 +35,33 @@ pub enum Action {
     Update { id: String, rel: String, path: String, changes: Vec<String>, folder_type: String, lines: Vec<String>, set_type: bool, set_devices: bool, set_ignores: bool },
     #[serde(rename_all = "camelCase")]
     Add { id: String, rel: String, path: String, folder_type: String, files_only: bool, lines: Vec<String> },
+    /// A folder that moved (its rule moved with a kept folder ID): `from` is where Syncthing has
+    /// it now. `rename`: the files are still at `from` and are renamed to `path` on this
+    /// computer; otherwise they are already at `path` (moved here by hand) and only Syncthing
+    /// is pointed there. No file is copied either way.
+    #[serde(rename_all = "camelCase")]
+    Move { id: String, rel: String, from: String, path: String, rename: bool, folder_type: String, lines: Vec<String> },
+}
+
+/// The folder ID in a Syncthing folder marker (`.stfolder/syncthing-folder-*.txt`), if `dir`
+/// has one.
+pub fn marker_id(dir: &Path) -> Option<String> {
+    for e in std::fs::read_dir(dir.join(".stfolder")).ok()?.flatten() {
+        let name = e.file_name();
+        if !name.to_string_lossy().starts_with("syncthing-folder-") {
+            continue;
+        }
+        let text = std::fs::read_to_string(e.path()).ok()?;
+        if let Some(id) = text.lines().find_map(|l| l.trim().strip_prefix("folderID:")) {
+            return Some(id.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Has `dir` anything in it? A missing folder counts as empty.
+fn has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false)
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -125,6 +152,7 @@ pub fn plan(ctx: &Ctx, rs: &RuleSet, client: &Client) -> Result<Plan, Error> {
 
     let mut removes = Vec::new();
     let mut updates = Vec::new();
+    let mut moves = Vec::new();
     let mut adds = Vec::new();
     for spec in &specs {
         let path = join_rel(&ctx.root, &spec.rel);
@@ -181,21 +209,59 @@ pub fn plan(ctx: &Ctx, rs: &RuleSet, client: &Client) -> Result<Plan, Error> {
                     updates.push(Action::Update { id: spec.id.clone(), rel: spec.rel.clone(), path: shown, changes, folder_type: ftype, lines, set_type, set_devices, set_ignores });
                 }
             }
+            Some(cur) if rs.ids.contains_key(&spec.rel) && inside(&expand_home(cur["path"].as_str().unwrap_or_default()), &ctx.root, ctx.os) => {
+                // A moved folder. Never copy it: rename it here, or point Syncthing at where it
+                // already is. When that is not clearly safe, stop and say why.
+                let from = expand_home(cur["path"].as_str().unwrap_or_default());
+                let from_shown = from.to_string_lossy().into_owned();
+                let at_new = marker_id(&path).as_deref() == Some(spec.id.as_str());
+                let at_old = marker_id(&from).as_deref() == Some(spec.id.as_str());
+                let rename = if at_new {
+                    false
+                } else if at_old && !has_files(&path) {
+                    true
+                } else if at_old {
+                    plan.problems.push(Problem {
+                        path: spec.rel.clone(),
+                        message: format!("{shown} already has files, and the folder that moved there is still at {from_shown}. Setu never merges two folders: empty or rename {shown}, then review again."),
+                    });
+                    continue;
+                } else {
+                    plan.problems.push(Problem {
+                        path: spec.rel.clone(),
+                        message: format!("The folder that moved to {shown} is not at {from_shown} or at {shown} on this computer. Put it back in one of those places, then review again."),
+                    });
+                    continue;
+                };
+                moves.push(Action::Move { id: spec.id.clone(), rel: spec.rel.clone(), from: from_shown, path: shown, rename, folder_type: ftype, lines });
+            }
             Some(cur) => {
                 // Same folder ID at a different path: remove and add again, so the other computer
                 // never sees "every file deleted".
                 removes.push(Action::Remove { id: spec.id.clone(), rel: spec.rel.clone(), path: cur["path"].as_str().unwrap_or_default().to_string() });
                 adds.push(Action::Add { id: spec.id.clone(), rel: spec.rel.clone(), path: shown, folder_type: ftype, files_only: spec.files_only, lines });
             }
-            None => adds.push(Action::Add { id: spec.id.clone(), rel: spec.rel.clone(), path: shown, folder_type: ftype, files_only: spec.files_only, lines }),
+            None => {
+                // A new folder must not take over another Setu folder's files: that would copy
+                // them a second time under a new name.
+                if let Some(other) = marker_id(&path).filter(|m| *m != spec.id && m.starts_with(FOLDER_PREFIX)) {
+                    plan.problems.push(Problem {
+                        path: spec.rel.clone(),
+                        message: format!("{shown} is the Setu folder {other}, moved here by hand. Use Moved folders to tell Setu about the move, so it is renamed on the other computers instead of copied again."),
+                    });
+                    continue;
+                }
+                adds.push(Action::Add { id: spec.id.clone(), rel: spec.rel.clone(), path: shown, folder_type: ftype, files_only: spec.files_only, lines })
+            }
         }
     }
     for (id, cur) in current {
         removes.push(Action::Remove { id, rel: String::new(), path: cur["path"].as_str().unwrap_or_default().to_string() });
     }
     // Removals first, so a folder that rejoins its parent is gone before the parent covers it;
-    // then updates, so a parent leaves out a new nested folder before that folder is added.
-    plan.actions = removes.into_iter().chain(updates).chain(adds).collect();
+    // then updates, so a parent leaves out a new nested folder before that folder is added or
+    // moved into it.
+    plan.actions = removes.into_iter().chain(updates).chain(moves).chain(adds).collect();
     Ok(plan)
 }
 
@@ -213,6 +279,58 @@ pub struct Report {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    #[serde(default)]
+    pub moved: usize,
+}
+
+/// Move one folder: pause it, rename it on disk when asked, point Syncthing at the new place,
+/// then let it run again as it was. If the rename fails nothing has changed and the folder runs
+/// on at its old place.
+fn move_folder(client: &Client, id: &str, from: &Path, to: &Path, rename: bool, patch: Value) -> Result<(), Error> {
+    let was_paused = client.folders()?.iter().find(|f| f["id"] == id).is_some_and(|f| f["paused"] == true);
+    // Paused, so its watcher lets go of the folder (Windows refuses to rename a watched folder)
+    // and it does not scan the half-moved state.
+    client.patch_folder(id, &json!({ "paused": true }))?;
+    if rename {
+        let moved = (|| -> std::io::Result<()> {
+            // `chanda` to `Chanda/Code`: where names ignore case (Windows, macOS) that is a move
+            // into itself, which the system refuses. Step aside to a temporary name first.
+            let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('\\', "/");
+            let into_itself = lower(to).starts_with(&format!("{}/", lower(from)));
+            let from = if into_itself {
+                let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let aside = from.with_file_name(format!("{name}.setu-moving"));
+                std::fs::rename(from, &aside)?;
+                aside
+            } else {
+                from.to_path_buf()
+            };
+            let done = (|| {
+                if let Some(p) = to.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                if to.is_dir() {
+                    // Checked empty when planning; `remove_dir` refuses if that changed since.
+                    std::fs::remove_dir(to)?;
+                }
+                // Same disk, so this is a rename: nothing is copied. Across disks it fails, and
+                // the folder stays where it is.
+                std::fs::rename(&from, to)
+            })();
+            if done.is_err() && into_itself {
+                let _ = std::fs::rename(&from, from.with_file_name(from.file_name().unwrap_or_default().to_string_lossy().trim_end_matches(".setu-moving")));
+            }
+            done
+        })();
+        if let Err(e) = moved {
+            let _ = client.patch_folder(id, &json!({ "paused": was_paused }));
+            return Err(Error::Setup(format!("could not move {} to {}: {e}", from.display(), to.display())));
+        }
+    }
+    let mut patch = patch;
+    patch["path"] = json!(to.to_string_lossy());
+    patch["paused"] = json!(was_paused);
+    client.patch_folder(id, &patch)
 }
 
 pub fn execute(ctx: &Ctx, rs: &RuleSet, plan: &Plan, client: &Client) -> Result<Report, Error> {
@@ -256,6 +374,13 @@ pub fn execute(ctx: &Ctx, rs: &RuleSet, plan: &Plan, client: &Client) -> Result<
                 f["versioning"]["params"] = json!({ "maxAge": KEEP_VERSIONS_SECS.to_string(), "cleanInterval": "3600" });
                 client.put_folder(&f)?;
                 report.added += 1;
+            }
+            Action::Move { id, rel, from, path, rename, folder_type, lines } => {
+                let to = PathBuf::from(path);
+                let patch = json!({ "label": label(rel, &ctx.root), "type": folder_type, "devices": devices });
+                move_folder(client, id, Path::new(from), &to, *rename, patch)?;
+                client.set_ignores(id, lines)?;
+                report.moved += 1;
             }
         }
     }
