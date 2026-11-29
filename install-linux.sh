@@ -53,7 +53,8 @@ main() {
   say "Finding the newest Setu"
   local api tarball name tmp
   api=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=20")
-  tarball=$(grep -o "https://[^\"]*/releases/download/v[^\"]*-linux-x64\.tar\.gz" <<<"$api" | head -n1)
+  # The newest version, not the first listed: GitHub's order is not always by version.
+  tarball=$(grep -o "https://[^\"]*/releases/download/v[^\"]*-linux-x64\.tar\.gz" <<<"$api" | sort -uV | tail -n1)
   [[ -n $tarball ]] || die "no Linux download found on the releases page"
   name=${tarball##*/}
 
