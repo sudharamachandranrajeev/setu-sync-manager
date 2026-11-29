@@ -59,6 +59,16 @@ pub fn marker_id(dir: &Path) -> Option<String> {
     None
 }
 
+/// Is `dir` the Setu folder `id`, where Syncthing's own settings already put that folder?
+/// Markers made by older Syncthing are an empty `.stfolder` folder with no ID in it; there, the
+/// settings are the proof. A marker that names another folder never counts.
+fn configured_marker(dir: &Path, id: &str) -> bool {
+    match marker_id(dir) {
+        Some(found) => found == id,
+        None => dir.join(".stfolder").is_dir(),
+    }
+}
+
 /// Has `dir` anything in it? A missing folder counts as empty.
 fn has_files(dir: &Path) -> bool {
     std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false)
@@ -237,7 +247,8 @@ pub fn plan(ctx: &Ctx, rs: &RuleSet, client: &Client) -> Result<Plan, Error> {
                 let from = expand_home(cur["path"].as_str().unwrap_or_default());
                 let from_shown = from.to_string_lossy().into_owned();
                 let at_new = marker_id(&path).as_deref() == Some(spec.id.as_str());
-                let at_old = marker_id(&from).as_deref() == Some(spec.id.as_str());
+                // `from` is where Syncthing has this very folder, so an old-style marker will do.
+                let at_old = configured_marker(&from, &spec.id);
                 let rename = if at_new {
                     false
                 } else if at_old && !has_files(&path) {
@@ -435,6 +446,21 @@ fn write_stignore(dir: &Path, id: &str, lines: &[String]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::really_inside;
+
+    #[test]
+    fn an_old_style_marker_counts_only_where_syncthing_has_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, named, other) = (tmp.path().join("old"), tmp.path().join("named"), tmp.path().join("other"));
+        std::fs::create_dir_all(old.join(".stfolder")).unwrap();
+        std::fs::create_dir_all(named.join(".stfolder")).unwrap();
+        std::fs::write(named.join(".stfolder/syncthing-folder-1.txt"), "folderID: setu-f-aaa
+").unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(super::configured_marker(&old, "setu-f-aaa"), "empty marker from older Syncthing");
+        assert!(super::configured_marker(&named, "setu-f-aaa"));
+        assert!(!super::configured_marker(&named, "setu-f-bbb"), "marker names another folder");
+        assert!(!super::configured_marker(&other, "setu-f-aaa"), "no marker at all");
+    }
 
     #[test]
     fn paths_are_inside_only_when_their_real_place_is() {

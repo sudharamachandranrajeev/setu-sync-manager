@@ -538,7 +538,9 @@ fn devices(s: &Session) -> Result<(), Error> {
             "not connected".to_string()
         };
         let state = match (&d.held, &rules) {
-            (Some(h), _) => format!("needs you: revision {} waits ({})", h.revision, h.reasons.first().cloned().unwrap_or_default()),
+            (Some(h), _) => format!("needs you: revision {} waits:
+      - {}", h.revision, h.reasons.join("
+      - ")),
             (None, Some(r)) if d.applied_at > 0 && d.applied_revision >= r.revision => "up to date".to_string(),
             (None, Some(r)) if r.devices.contains_key(&d.id) => format!("applying revision {}", r.revision),
             _ => "not in the rules".to_string(),
