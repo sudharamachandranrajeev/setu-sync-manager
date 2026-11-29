@@ -52,6 +52,7 @@ Most commands talk to the running Setu app, which holds the sync engine.
   setu rule <path> <choice> [--file] Change a choice in the draft. <choice> is
                                      off, both, inherit, from-here, from-other
   setu rules                         Show the rules being worked on
+  setu moves [accept]                Synced folders moved by hand; accept puts them in the draft
   setu plan                          What applying would change: Syncthing here, and files
                                      on both computers (scans this folder)
   setu apply [--yes] [--accept-replacements]
@@ -232,6 +233,28 @@ fn run(args: &[String]) -> Result<(), Error> {
             say!("Draft updated. `setu plan` shows what applying would change.");
             Ok(())
         }
+        "moves" => {
+            let s = Session::open()?;
+            let found = s.moved()?;
+            if found.is_empty() {
+                say!("No synced folder has been moved.");
+                return Ok(());
+            }
+            for m in &found {
+                match &m.problem {
+                    None => say!("  {} -> {}", m.from, m.to),
+                    Some(p) => say!("  {} -> {}  (cannot move: {p})", m.from, m.to),
+                }
+            }
+            if args.get(1).map(String::as_str) != Some("accept") {
+                say!("`setu moves accept` puts the moves without a problem into the draft.");
+                return Ok(());
+            }
+            let ok: Vec<(String, String)> = found.iter().filter(|m| m.problem.is_none()).map(|m| (m.from.clone(), m.to.clone())).collect();
+            s.accept_moves(&ok)?;
+            say!("{} move(s) in the draft. `setu plan` shows them; `setu apply` renames them everywhere.", ok.len());
+            Ok(())
+        }
         "plan" => {
             let s = Session::open()?;
             let (rules, plan) = s.plan()?;
@@ -272,7 +295,7 @@ fn run(args: &[String]) -> Result<(), Error> {
                 guard_ok = line.trim() == "replace";
             }
             let r = s.apply(&plan, &pv, guard_ok)?;
-            say!("Done: {} added, {} changed, {} removed. Revision {} applied here.", r.added, r.updated, r.removed, plan.revision);
+            say!("Done: {} added, {} changed, {} moved, {} removed. Revision {} applied here.", r.added, r.updated, r.moved, r.removed, plan.revision);
             Ok(())
         }
         "discard" => {
