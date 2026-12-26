@@ -29,4 +29,4 @@ tauri-plugin-dialog = "2.8.4"
 
 [target.'cfg(windows)'.dependencies]
 # Already used by notify-rust on Windows; used directly for the toast's progress bar.
-tauri-winrt-notification = "0.8"
+tauri-winrt-notification = "0.9"
